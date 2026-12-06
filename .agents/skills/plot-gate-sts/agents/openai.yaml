@@ -1,0 +1,13 @@
+interface:
+  display_name: 栅压依赖 STS 绘图
+  short_description: Plot and compare calibrated gate-dependent STS spectra
+  default_prompt: 用 $plot-gate-sts 绘制这两组栅压依赖谱，核对实验参数并选用可解释的色阶。
+  icon_small: assets/icon.svg
+  icon_large: assets/icon.svg
+policy:
+  products:
+  - chatgpt
+  - codex
+  - api
+  - atlas
+  allow_implicit_invocation: true

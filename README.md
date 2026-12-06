@@ -1,2 +1,59 @@
 # plot-gate-sts
-An Agent Skill for plotting gate-dependent scanning tunneling spectroscopy (STS) maps and comparing sites with independently measured reference spectra.
+
+把 Nanonis 点谱序列或栅压–偏压矩阵绘制成论文用 STS 伪色图、瀑布图和切线。比较两个位置时，可以用各位置独立采集的同条件单谱标定整张图，让两图共用一根有物理单位的色条。默认字体为 Arial，伪色图用 `RdYlBu_r`。每次绘图都保存可核查的 JSON 记录。
+
+An Agent Skill and Python CLI for gate-dependent scanning tunneling spectroscopy. The paired-spectrum workflow transfers both maps onto the measurement scale of independent point spectra and checks the relative peak heights on held-out biases.
+
+![合成数据示例：A、B 两个位置使用公共电导色条，右侧为独立单谱与标定后图中切线的对照。](examples/paired-spectra.png)
+
+## 在 Agent 中使用
+
+克隆这个仓库，在仓库目录启动 Codex，它会从 [项目技能目录](.agents/skills/plot-gate-sts/SKILL.md) 读取技能。其他支持 Agent Skills 的工具可以把整个 `plot-gate-sts` 文件夹复制到该工具的技能目录。使用能够执行 Python 并访问输入数据的环境。主脚本和用于读谱、标定的模块都随技能提供。
+
+~~~bash
+git clone https://github.com/MrDe11a/plot-gate-sts.git
+cd plot-gate-sts
+python -m pip install -r .agents/skills/plot-gate-sts/requirements.txt
+~~~
+
+使用 Python 3.10 或更高版本。开启高斯平滑时另装 `scipy`。要严格使用 Arial，在渲染机上安装该字体并传入 `--strict-font`。默认允许字体回退并记录实际字体。
+
+可以直接对 Agent 说：
+
+> 用 $plot-gate-sts 比较 A 和 B 的栅压图。两个位置各有一条在相同条件下采的 0 V 栅压单谱。用两侧背景标定，把目标峰留作独立检验。输出共用色条的双图、同栅压单谱叠图和 B/A 峰高比，注明实际使用的偏压区间。
+
+在其他项目使用 Codex 时，将本仓库的 `.agents/skills/plot-gate-sts/` 复制到目标项目同名目录，或安装到个人 `~/.agents/skills/plot-gate-sts/`。在执行绘图命令的 Python 环境中安装该目录里的依赖。
+
+## 用合成数据验证
+
+从仓库根目录运行：
+
+~~~bash
+python examples/paired_spectra.py
+~~~
+
+脚本在 `sts-demo/` 生成两张合成栅压图、两个独立单谱文件和各自的 JSON 配置，然后调用随附的绘图程序。A、B 原始图的峰值分别是 4 和 12 nS，同条件单谱的峰值分别是 2 和 3 nS。用峰外区间拟合后，脚本会检查标定系数是否为 0.50 和 0.25，并核验留出的峰区中两图与两条参考单谱的 B/A 是否均为 1.50。主图、残差图和绘图记录保存在 `sts-demo/figures/`。
+
+## 处理实验数据
+
+单图可以直接运行，例如以下命令会同时输出最接近零偏压处的栅压切线：
+
+~~~bash
+python .agents/skills/plot-gate-sts/scripts/plot_gate_sts.py map.npz --cut-mv 0 --output figures
+~~~
+
+NPZ 的 `bias_v` 和 `gate_v` 为一维坐标，`didv_s` 为形状 `(n_gate, n_bias)` 的电导矩阵，单位 S。Nanonis 文件夹可在 JSON 中指定偏压列、测量通道以及栅压来源。对以 A 记录的锁相 X，给出增益、相位和结上调制约定后才能换算电导。
+
+双图单谱标定示例：
+
+~~~bash
+python .agents/skills/plot-gate-sts/scripts/plot_gate_sts.py map-A.npz map-B.npz \
+  --settings-a settings-A.json --settings-b settings-B.json \
+  --quantity anchored --output paired-figures
+~~~
+
+对每个位置，用独立参考谱拟合一个正乘数，应用到该位置整张图，然后共享色阶。此时颜色可直接比较**参考测量条件下的电导**。把跨位置峰高比解释成本征 LDOS 比，还需要对两处的隧穿矩阵元、稳针和能量分辨率有独立约束。只有一个参考栅压时，其他栅压行沿用同一系数；补测其他栅压的参考单谱可以检验这个假设。
+
+- [输入格式与完整命令示例](.agents/skills/plot-gate-sts/references/inputs.md)
+- [五种绘图量与色阶的选择](.agents/skills/plot-gate-sts/references/comparison.md)
+- [独立单谱标定、残差和峰高比](.agents/skills/plot-gate-sts/references/paired-spectra.md)
