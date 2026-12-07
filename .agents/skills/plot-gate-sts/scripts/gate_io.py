@@ -179,8 +179,12 @@ def _setpoint(spec, key, stored, n):
     return _per_gate(spec.get(key, stored), n, key)
 
 
-def _dat_panel(spec, folder, base):
-    source, files, gates = _gate_source(spec, folder, base)
+def _dat_panel(spec, folder, base, *, single_file=None):
+    if single_file is None:
+        source, files, gates = _gate_source(spec, folder, base)
+    else:
+        files = [single_file]
+        source, gates = ("gate_key", []) if "gate_key" in spec else ("unspecified", [np.nan])
     bias_column = spec.get("bias_column", "Bias calc (V)")
     signal_column = spec.get("signal_column", "LI Demod 1 X (A)")
     current_column = spec.get("current_column", "Current (A)")
@@ -238,16 +242,41 @@ def _dat_panel(spec, folder, base):
                   "acquisition_order": acquisition})
 
 
-def _npz_panel(spec, path):
+def _select_npz_point(signal, current, pixel):
+    """Return a single row from a point export or a (y, x, bias) spectral grid."""
+    if pixel is None:
+        if signal.ndim == 3:
+            raise ValueError("For a spectral grid, select a pixel with zero-based pixel_yx: [y, x].")
+    else:
+        if (not isinstance(pixel, (list, tuple)) or len(pixel) != 2
+                or any(type(i) is not int or i < 0 for i in pixel)):
+            raise ValueError("pixel_yx must be two nonnegative integer indices, [y, x].")
+        y, x = pixel
+        if signal.ndim != 3 or y >= signal.shape[0] or x >= signal.shape[1]:
+            raise ValueError(f"Pixel {pixel} outside spectral grid with shape {signal.shape}; expected (y, x, bias).")
+        if current is not None and current.ndim == 3:
+            if current.shape != signal.shape:
+                raise ValueError("current_a spectral grid shape must match the signal grid.")
+            current = current[y, x]
+        signal = signal[y, x]
+    signal = np.atleast_2d(signal)
+    if signal.ndim != 2 or signal.shape[0] != 1:
+        raise ValueError("Expected a one-dimensional point spectrum, one signal row, or a selected grid pixel.")
+    return signal, None if current is None else np.atleast_2d(current)
+
+
+def _npz_panel(spec, path, *, single_spectrum=False):
     text_keys = {"gate_key", "manifest", "gate_range_v", "file_order", "expected_count", "glob",
                  "bias_column", "signal_column", "signal_unit", "current_column",
                  "vset_key", "iset_key", "encoding", "bias_divider"}
     if text_keys.intersection(spec):
         raise ValueError(f"Options for text files in NPZ panel: {sorted(text_keys.intersection(spec))}.")
     with np.load(path, allow_pickle=False) as archive:
-        if not {"bias_v", "gate_v"}.issubset(archive.files):
+        if "bias_v" not in archive or (not single_spectrum and "gate_v" not in archive):
             raise ValueError("NPZ requires bias_v and gate_v axes in V.")
-        bias, gates = (np.asarray(archive[k], dtype=float) for k in ("bias_v", "gate_v"))
+        bias = np.asarray(archive["bias_v"], dtype=float)
+        gates = np.asarray(archive.get("gate_v", [np.nan]), dtype=float)
+        source = {"gate_source": "NPZ gate_v" if "gate_v" in archive else "unspecified"}
         source_keys = {"didv_s", "signal"}.intersection(archive.files)
         if len(source_keys) != 1:
             raise ValueError("NPZ needs exactly one of didv_s or signal (with scalar text unit).")
@@ -255,20 +284,40 @@ def _npz_panel(spec, path):
             unit, factor = "S", 1.0
             if "unit" in archive and _unit(archive["unit"].item()) != ("S", 1.0):
                 raise ValueError("NPZ unit contradicts didv_s.")
-            signal = np.asarray(archive["didv_s"], dtype=float)
+            signal = archive["didv_s"]
         else:
             if "unit" not in archive:
                 raise ValueError("Missing scalar text unit for NPZ signal.")
             unit, factor = _unit(archive["unit"].item())
-            signal = np.asarray(archive["signal"], dtype=float) * factor
-        current = np.asarray(archive["current_a"], dtype=float) if "current_a" in archive else None
-        vset = _setpoint(spec, "vset_v", archive.get("vset_v"), gates.size)
-        iset = _setpoint(spec, "iset_a", archive.get("iset_a"), gates.size)
+            signal = archive["signal"]
+        current = archive.get("current_a")
+        stored_setpoints = {key: archive.get(key) for key in ("vset_v", "iset_a")}
+        if single_spectrum:
+            gates = np.atleast_1d(gates)
+            if gates.shape != (1,):
+                raise ValueError("A point spectrum or a spectral grid must have at most one acquisition gate.")
+            pixel = spec.get("pixel_yx")
+            source.update(signal_shape_in_file=list(signal.shape), pixel_yx=pixel)
+            signal, current = _select_npz_point(signal, current, pixel)
+            for key, value in stored_setpoints.items():
+                if pixel is not None and value is not None and value.ndim == 2:
+                    if list(value.shape) != source["signal_shape_in_file"][:2]:
+                        raise ValueError(f"{key} map dimensions must match the spectral grid.")
+                    stored_setpoints[key] = value[tuple(pixel)]
+        vset = _setpoint(spec, "vset_v", stored_setpoints["vset_v"], gates.size)
+        iset = _setpoint(spec, "iset_a", stored_setpoints["iset_a"], gates.size)
+        # Cast and convert only the selected point when the archive holds a spectral grid.
+        signal = np.asarray(signal, dtype=float)
+        if factor != 1:
+            signal = signal * factor
+        if current is not None:
+            current = np.asarray(current, dtype=float)
+    source["signal_key"] = next(iter(source_keys))
     return Panel(bias, gates, signal, unit, current, vset, iset,
-                 {"gate_source": "NPZ gate_v", "signal_key": next(iter(source_keys))})
+                 source)
 
 
-def load_panel(spec, base_dir=Path(".")):
+def load_panel(spec, base_dir=Path("."), *, single_spectrum=False):
     """Read one panel spec. Setpoints in config/NPZ are at the junction, in SI."""
     valid_keys = {
         "path", "glob", "encoding", "bias_column", "signal_column", "current_column",
@@ -277,6 +326,8 @@ def load_panel(spec, base_dir=Path(".")):
         "gain_s_per_signal_unit", "calibration_note", "acquisition",
         "reference_conductance_s", "reference_note",
     }
+    if single_spectrum:
+        valid_keys.update({"gate_v", "pixel_yx"})
     unknown_keys = set(spec).difference(valid_keys)
     if unknown_keys:
         raise ValueError(f"Unrecognized input settings: {sorted(unknown_keys)}. "
@@ -285,20 +336,39 @@ def load_panel(spec, base_dir=Path(".")):
         raise ValueError("acquisition must be an object of descriptive metadata.")
     base = Path(base_dir)
     path = (base / spec["path"]).resolve()
-    if path.is_dir():
+    if single_spectrum and {"gate_range_v", "expected_count", "file_order", "manifest", "glob"}.intersection(spec):
+        raise ValueError("Select a point spectrum by its file path; a gate series is not required.")
+    if single_spectrum and path.is_file() and path.suffix.lower() == ".dat":
+        if "pixel_yx" in spec:
+            raise ValueError("pixel_yx selects a pixel in a three-dimensional NPZ spectral grid.")
+        panel = _dat_panel(spec, path.parent, base, single_file=path)
+    elif path.is_dir() and not single_spectrum:
         panel = _dat_panel(spec, path, base)
     elif path.is_file() and path.suffix.lower() == ".npz":
-        panel = _npz_panel(spec, path)
+        panel = _npz_panel(spec, path, single_spectrum=single_spectrum)
     else:
+        if single_spectrum:
+            raise ValueError(f"Expected an exported .dat spectrum, point NPZ, or spectral grid NPZ, got {path}.")
         raise ValueError(f"Expected a Nanonis directory or .npz file, got {path}.")
     bx = _direction(panel.bias_v, "bias_v", 2)
-    gy = _direction(panel.gate_v, "gate_v", 1)
+    if single_spectrum and "gate_v" in spec:
+        named_gate = float(spec["gate_v"])
+        if not np.isfinite(named_gate):
+            raise ValueError("Explicit reference gate_v must be finite.")
+        if np.isnan(panel.gate_v[0]):
+            panel.gate_v = np.array([named_gate])
+            panel.provenance["gate_source"] = "reference settings"
+        elif not np.isclose(panel.gate_v[0], named_gate, rtol=0, atol=1e-6):
+            raise ValueError("Explicit reference gate_v conflicts with the acquisition gate in its own file.")
+    unknown_gate = single_spectrum and panel.gate_v.shape == (1,) and np.isnan(panel.gate_v[0])
+    gy = slice(None) if unknown_gate else _direction(panel.gate_v, "gate_v", 1)
     shape = (panel.gate_v.size, panel.bias_v.size)
     if panel.signal.shape != shape or (panel.current_a is not None and panel.current_a.shape != shape):
         raise ValueError(f"Signal and DC current must have shape (gate, bias) = {shape}.")
-    if not np.isfinite(panel.signal).any():
+    # An empty reference pixel can be reported and skipped if other points are usable.
+    if not single_spectrum and not np.isfinite(panel.signal).any():
         raise ValueError(f"No finite signal in {path}.")
-    panel.provenance.update({"path": str(path), "acquired_gate_v": panel.gate_v.tolist(),
+    panel.provenance.update({"path": str(path), "acquired_gate_v": [None] if unknown_gate else panel.gate_v.tolist(),
                              "acquired_unit_si": panel.unit, "gate_rows_reversed": gy.step == -1,
                              "bias_axis_reversed_after_load": bx.step == -1})
     panel.bias_v, panel.gate_v = panel.bias_v[bx], panel.gate_v[gy]
@@ -334,7 +404,7 @@ def load_panel(spec, base_dir=Path(".")):
             raise ValueError("reference_note must describe the independent reference acquisition "
                              "and how its comparability was checked.")
         panel.reference_conductance_s = reference[gy]
-        panel.provenance["reference"] = {"gate_v": panel.gate_v.tolist(),
+        panel.provenance["reference"] = {"gate_v": [None] if unknown_gate else panel.gate_v.tolist(),
                                          key: panel.reference_conductance_s.tolist(),
                                          "reference_note": note.strip()}
     panel.provenance["output_unit"] = panel.unit

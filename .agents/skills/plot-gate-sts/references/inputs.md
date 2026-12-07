@@ -52,6 +52,10 @@ np.savez("AtA.npz", bias_v=bias_V, gate_v=gate_V, didv_s=conductance_S,
 
 若两个位置各有一条或多条在共同条件下补测的单谱，按 [同条件单谱标定](paired-spectra.md) 配置 anchored 模式。这里的 reference_conductance_s 只用于标量相除的 reference 模式。
 
+## 外部参考输入
+
+用另一套数据指定两图的相对显示色阶时，在 A、B 的设置中分别提供 `display_contrast.spectra`，绘图量选 `contrast`。可用独立的单谱或同一光谱网格中的不同像素。详细格式、默认选区和示例见 [外部参考调色阶](external-contrast.md)。
+
 ## 运行示例
 
 以下命令中的窗口与阈值仅为示例。数据路径从当前目录解析。每次运行始终输出所选量的伪色图，瀑布图和切线按需添加。

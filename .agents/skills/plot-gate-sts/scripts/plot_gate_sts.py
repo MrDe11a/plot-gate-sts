@@ -29,8 +29,8 @@ def parser():
     p.add_argument("--settings-a", type=Path, help="Panel A loader options, JSON object")
     p.add_argument("--settings-b", type=Path, help="Panel B loader options, JSON object")
     p.add_argument("--label", action="append", help="Panel title; repeat in input order")
-    p.add_argument("--quantity", choices=["raw", "setpoint", "feenstra", "reference", "anchored"], default="raw",
-                   help="reference divides dI/dV by a supplied reference conductance; anchored fits each map to independent spectra under common conditions using anchor_calibration in each panel's settings.")
+    p.add_argument("--quantity", choices=["raw", "setpoint", "feenstra", "reference", "anchored", "contrast"], default="raw",
+                   help="reference divides by a reference conductance; anchored fits independent common-condition spectra; contrast uses external feature heights in display_contrast to set a relative display scale.")
     p.add_argument("--scale", choices=["shared", "shared-signal", "independent"],
                    help="Pair: shared for calibrated conductance/ratios; shared-signal for equivalent detector readouts; independent otherwise.")
     p.add_argument("--limits", type=float, nargs=2, metavar=("LOW", "HIGH"),
@@ -70,9 +70,9 @@ def validate(args):
         raise ValueError("--settings-b requires the second input.")
     if args.label and len(args.label) != len(args.inputs):
         raise ValueError("Supply exactly one --label per input or omit labels.")
-    if args.quantity == "anchored":
+    if args.quantity in ("anchored", "contrast"):
         if len(args.inputs) != 2 or args.scale not in (None, "shared"):
-            raise ValueError("anchored requires two maps and a shared scale; omit --scale or use --scale shared.")
+            raise ValueError(f"{args.quantity} requires two maps and a shared scale; omit --scale or use --scale shared.")
         args.scale = "shared"
     if args.limits and (args.vmin is not None or args.vmax is not None):
         raise ValueError("Use --limits or --vmin/--vmax, not both.")
@@ -124,19 +124,25 @@ def publication_style(requested, strict):
     return actual
 
 
-def load_spec(path, config, mode):
+def load_spec(path, config, mode, bias_range_mv=None, gate_range_v=None):
     spec = json.loads(config.read_text(encoding="utf-8-sig")) if config else {}
     if not isinstance(spec, dict):
         raise ValueError("Settings must contain one JSON object.")
     spec["path"] = str(Path(path).resolve())
     base = config.resolve().parent if config else Path.cwd()
-    panel = load_panel({k: v for k, v in spec.items() if k != "anchor_calibration"}, base_dir=base)
+    panel = load_panel({k: v for k, v in spec.items() if k not in {"anchor_calibration", "display_contrast"}}, base_dir=base)
     anchor = None
     if mode == "anchored":
         from anchor_fit import fit_anchor_scale
         if not isinstance(spec.get("anchor_calibration"), dict):
             raise ValueError(f"{path}: anchored requires an anchor_calibration object in the panel settings.")
         anchor = fit_anchor_scale(panel, spec["anchor_calibration"], base_dir=base)
+    elif mode == "contrast":
+        from anchor_fit import fit_contrast_scale
+        if not isinstance(spec.get("display_contrast"), dict):
+            raise ValueError(f"{path}: contrast requires a display_contrast object in each panel's settings.")
+        anchor = fit_contrast_scale(panel, spec["display_contrast"], base_dir=base,
+                                    bias_range_mv=bias_range_mv, gate_range_v=gate_range_v)
     return panel, spec, anchor
 
 
@@ -199,13 +205,56 @@ def chosen_edges(coords, indices):
     return np.clip(cropped, all_edges[0], all_edges[-1])
 
 
+def contrast_summary(loaded):
+    fits = [fit for _, _, fit in loaded]
+    if fits[0].unit != fits[1].unit:
+        raise ValueError("For relative contrast, express both panels' reference spectra on one common readout scale.")
+    references = [fit.diagnostics["references"] for fit in fits]
+    medians = [float(np.median([ref["reference_feature"]["height"] for ref in refs])) for refs in references]
+    base = medians[0]
+    mapped_heights = []
+    for fit, refs in zip(fits, references):
+        # A single denominator keeps the requested relative strength between panels.
+        gain = fit.factor / base
+        if not np.isfinite(gain) or gain <= 0:
+            raise ValueError("Reference and map feature heights do not yield a finite positive display gain.")
+        fit.diagnostics["display_gain_per_map_unit"] = gain
+        for ref in refs:
+            ref["target_reference_feature_au"] = ref["reference_feature"]["height"] / base
+            ref["displayed_map_feature_au"] = ref["map_feature"]["height"] * gain
+        mapped_heights.append(float(np.median([r["displayed_map_feature_au"] for r in refs])))
+    paths = [{ref["reference_path"] for ref in refs} for refs in references]
+    spectra = [{(ref["reference_path"], tuple(ref.get("pixel_yx") or ())) for ref in refs}
+               for refs in references]
+    return {
+        "normalization": "One common denominator for both panels: median selected reference feature height in panel A.",
+        "reference_denominator": base, "reference_unit": fits[0].unit,
+        "colorbar_quantity": "Relative intensity for display, normalized by the reference denominator.",
+        "feature_measurement": "On unsmoothed input samples; optional feature backgrounds affect only the scale estimate.",
+        "map_transformation": "Multiply every map pixel by its panel display gain once; zero maps to zero.",
+        "target_reference_median_B_over_A": medians[1] / base,
+        "displayed_map_feature_median_B_over_A": mapped_heights[1] / mapped_heights[0],
+        "reference_paths_assigned_to_both_panels": sorted(paths[0] & paths[1]),
+        "same_spectra_assigned_to_both_panels": [
+            {"path": path, "pixel_yx": list(pixel) if pixel else None}
+            for path, pixel in sorted(spectra[0] & spectra[1])
+        ],
+    }
+
+
 def prepare(panel, spec, anchor, title, args):
     x = np.asarray(panel.bias_v) * 1000
     y = np.asarray(panel.gate_v)
-    if anchor is None:
+    display_gain = None
+    if args.quantity == "contrast":
+        display_gain = anchor.diagnostics["display_gain_per_map_unit"]
+        values = panel.signal * display_gain
+        cbar_label, unit = "Reference-scaled intensity (a.u.)", "a.u."
+    elif anchor is None:
         values, cbar_label, unit = shown_quantity(panel, args.quantity, args)
     else:
         display_factor, unit = DISPLAY[anchor.unit]
+        display_gain = anchor.factor * display_factor
         values = panel.signal * anchor.factor * display_factor
         name = "dI/dV" if anchor.unit == "S" else "readout"
         cbar_label = f"Reference-condition {name} ({unit})"
@@ -226,10 +275,12 @@ def prepare(panel, spec, anchor, title, args):
     if args.quantity == "feenstra":
         info["feenstra"] = {"zero_guard_mv": args.zero_guard_mv if args.zero_guard_mv is not None else float(np.median(np.diff(x))),
                             "current_floor_pa": args.current_floor_pa}
-    if anchor is not None:
+    if args.quantity == "contrast":
+        info["display_contrast"] = anchor.diagnostics
+    elif anchor is not None:
         info["anchor_calibration"] = anchor.diagnostics
     return dict(panel=panel, anchor=anchor, title=title, x=x, y=y, xi=xi, yi=yi, mi=mi, z=z, field=field,
-                finite=finite, label=cbar_label, unit=unit, info=info)
+                finite=finite, label=cbar_label, unit=unit, info=info, display_gain=display_gain)
 
 
 def color_norm(values, args):
@@ -377,8 +428,8 @@ def draw_maps(panels, args, scale, main_groups=()):
             ax.set_title(p["title"])
         stat = clipped(p["finite"], norm)
         p["info"].update({"display_limits": [norm.vmin, norm.vmax], "clipped_fraction_of_finite": stat})
-        if p["anchor"] is not None:
-            display_gain = p["anchor"].factor * DISPLAY[p["anchor"].unit][0]
+        if p["display_gain"] is not None:
+            display_gain = p["display_gain"]
             p["info"]["equivalent_unscaled_map_limits"] = {
                 "unit": p["panel"].unit,
                 "values": [norm.vmin / display_gain, norm.vmax / display_gain]}
@@ -539,8 +590,10 @@ def run(args):
         print(f"Font substitution: {args.font} -> {resolved_font}", file=sys.stderr)
     labels = args.label or ([""] if len(args.inputs) == 1 else ["A", "B"])
     configs = [args.settings_a, args.settings_b]
-    panels = [prepare(*load_spec(path, config, args.quantity), label, args)
-              for path, config, label in zip(args.inputs, configs, labels)]
+    loaded = [load_spec(path, config, args.quantity, args.bias_range, args.gate_range)
+              for path, config in zip(args.inputs, configs)]
+    contrast = contrast_summary(loaded) if args.quantity == "contrast" else None
+    panels = [prepare(*entry, label, args) for entry, label in zip(loaded, labels)]
     scale = "single" if len(panels) == 1 else args.scale or "independent"
     groups = group_anchor_traces(panels) if args.quantity == "anchored" else []
     main_groups = []
@@ -577,6 +630,8 @@ def run(args):
                 "limit_population": "finite displayed gate/bias pixels; concatenate panels for shared percentile limits",
                 "smoothing": "Gaussian in samples on uniform axes, reflecting within finite runs; maps normalized before filtering",
                 "masked_color": "#d9d9d9", "panels": [p["info"] for p in panels], "figures": files}
+        if contrast is not None:
+            info["display_contrast"] = contrast
         if groups:
             info["anchor_checks"] = anchor_checks
             info["anchor_trace_processing"] = ("Unsmoothed reference and raw map row, at their native bias grids; "
@@ -586,6 +641,14 @@ def run(args):
         (tmp/metadata).write_text(json.dumps(info, indent=2, ensure_ascii=False, allow_nan=False)+"\n", encoding="utf-8")
         for name in files + [metadata]:
             os.replace(tmp/name, args.output/name)
+    if contrast is not None:
+        print(f"Reference median feature B/A = {contrast['target_reference_median_B_over_A']:.6g}; "
+              f"display-scaled map median feature B/A = {contrast['displayed_map_feature_median_B_over_A']:.6g}.")
+        for p in panels:
+            unused = p["info"]["display_contrast"]["unused_references"]
+            if unused:
+                print(f"{p['title']}: skipped {len(unused)} undefined reference assignment(s); "
+                      f"see unused_references in {metadata}.", file=sys.stderr)
     print(f"Saved {len(files)} figure file(s); metadata: {args.output/metadata}")
 
 

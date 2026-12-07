@@ -1,4 +1,4 @@
-"""Transfer a gate map to the scale of independently acquired, same-site spectra."""
+"""Scale a gate map using matched spectra or user-assigned reference features."""
 from dataclasses import dataclass
 from glob import escape
 from pathlib import Path
@@ -235,3 +235,138 @@ def fit_anchor_scale(panel, spec, base_dir=Path(".")):
                    "validation": "Inspect residuals, held-out windows and per-anchor factors; "
                                  "agreement at measured gates does not verify other gates."}
     return AnchorFit(factor, unit, diagnostics, traces)
+
+
+class _UndefinedFeature(ValueError):
+    """No measurable positive amplitude for this particular reference assignment."""
+
+
+def _native_samples(axis, window):
+    if window is None:
+        return np.ones(axis.size, dtype=bool)
+    lo, hi = window
+    tolerance = 8 * np.finfo(float).eps * max(1.0, abs(lo), abs(hi))
+    return (axis >= lo - tolerance) & (axis <= hi + tolerance)
+
+
+def _feature_window(window, key):
+    if window is None:
+        return None
+    return _windows([window], key)[0]
+
+
+def _peak_feature(axis, values, window, background_window):
+    window = [float(axis[0]), float(axis[-1])] if window is None else window
+    finite = np.isfinite(values)
+    sample = np.flatnonzero(finite & _native_samples(axis, window))
+    if not sample.size:
+        raise _UndefinedFeature(f"Peak window {window} mV contains no finite measured samples.")
+    baseline, background_range, count = 0.0, None, 0
+    if background_window is not None:
+        background_rows = np.flatnonzero(finite & _native_samples(axis, background_window))
+        if not background_rows.size:
+            raise _UndefinedFeature(f"Background window {background_window} mV contains no finite measured samples.")
+        baseline = float(np.median(values[background_rows]))
+        background_range = axis[background_rows[[0, -1]]].tolist()
+        count = int(background_rows.size)
+    peak = sample[int(np.argmax(values[sample]))]
+    height = float(values[peak] - baseline)
+    if not np.isfinite(height) or height <= 0:
+        raise _UndefinedFeature(f"Peak height in {window} mV must be positive for multiplicative display scaling "
+                                f"(maximum {values[peak]:g}, background {baseline:g}).")
+    return {"height": height, "peak_value": float(values[peak]), "peak_bias_mv": float(axis[peak]),
+            "window_mv": window, "sampled_range_mv": axis[sample[[0, -1]]].tolist(), "n": int(sample.size),
+            "background": baseline, "background_window_mv": background_window,
+            "background_sampled_range_mv": background_range, "background_n": count}
+
+
+def _contrast_map_row(gates, requested_gate, ref_gate, visible_range):
+    if requested_gate is not None:
+        target = float(requested_gate)
+        if not np.isfinite(target):
+            raise ValueError("map_gate_v must be finite.")
+        rows = np.arange(gates.size)
+        policy = "nearest to explicitly requested map gate"
+    else:
+        rows = np.flatnonzero(_native_samples(gates, visible_range))
+        if not rows.size:
+            raise ValueError("No measured map gate in the displayed gate range.")
+        low, high = gates[rows[[0, -1]]]
+        if ref_gate is not None and low <= ref_gate <= high:
+            target, policy = ref_gate, "nearest visible gate to reference acquisition gate"
+        else:
+            target, policy = (low + high) / 2, "nearest to midpoint of visible measured gate range"
+    distance = np.abs(gates[rows] - target)
+    tolerance = 8 * np.finfo(float).eps * max(1.0, abs(target), float(np.min(distance)))
+    # Gate coordinates were sorted by the loader; ties go to the lower gate.
+    nearest = np.flatnonzero(distance <= distance.min() + tolerance)[0]
+    return int(rows[nearest]), float(target), policy
+
+
+def fit_contrast_scale(panel, spec, base_dir=Path("."), *, bias_range_mv=None, gate_range_v=None):
+    """Choose a display multiplier from native peak heights in unrelated spectra."""
+    allowed = {"spectra", "note"}
+    if not isinstance(spec, dict) or set(spec).difference(allowed):
+        raise ValueError("display_contrast must contain spectra and optionally a note.")
+    assignments = spec.get("spectra")
+    if not isinstance(assignments, list) or not assignments:
+        raise ValueError("display_contrast.spectra must name at least one reference.")
+    note = spec.get("note", "")
+    if not isinstance(note, str):
+        raise ValueError("display_contrast.note must be text.")
+    keys = {"map_gate_v", "map_window_mv", "reference_window_mv",
+            "map_background_window_mv", "reference_background_window_mv"}
+    map_bias = panel.bias_v * 1000
+    unit = None
+    used, unused = [], []
+    for assignment in assignments:
+        if not isinstance(assignment, dict) or not isinstance(assignment.get("path"), str):
+            raise ValueError("Each display reference needs a file path.")
+        loader = {k: v for k, v in assignment.items() if k not in keys}
+        ref = load_panel(loader, base_dir, single_spectrum=True)
+        if unit is not None and ref.unit != unit:
+            raise ValueError("Display references for one panel must share a comparable signal unit.")
+        unit = ref.unit
+        ref_gate = None if np.isnan(ref.gate_v[0]) else float(ref.gate_v[0])
+        row, target, policy = _contrast_map_row(panel.gate_v, assignment.get("map_gate_v"),
+                                                ref_gate, gate_range_v)
+        windows = {k: _feature_window(assignment.get(k), k) for k in keys if k.endswith("_mv")}
+        map_window = windows["map_window_mv"] or (list(bias_range_mv) if bias_range_mv is not None else None)
+        record = {"reference_path": ref.provenance["path"], "pixel_yx": loader.get("pixel_yx"),
+                  "reference_settings": assignment, "reference_source": ref.provenance,
+                  "reference_gate_v": ref_gate, "map_row": row, "map_gate_v": float(panel.gate_v[row]),
+                  "map_gate_target_v": target, "map_gate_selection": policy,
+                  "reference_window_selection": "explicit" if windows["reference_window_mv"] else "native bias range",
+                  "map_window_selection": "explicit" if windows["map_window_mv"] else "displayed bias range"}
+        try:
+            map_feature = _peak_feature(map_bias, panel.signal[row], map_window,
+                                        windows["map_background_window_mv"])
+            ref_feature = _peak_feature(ref.bias_v * 1000, ref.signal[0], windows["reference_window_mv"],
+                                        windows["reference_background_window_mv"])
+            ratio = ref_feature["height"] / map_feature["height"]
+            if not np.isfinite(ratio) or ratio <= 0:
+                raise _UndefinedFeature("The reference-to-map feature ratio must be finite and positive.")
+        except _UndefinedFeature as error:
+            record["reason"] = str(error)
+            unused.append(record)
+            continue
+        record.update(reference_feature=ref_feature, map_feature=map_feature, per_reference_factor=ratio)
+        used.append(record)
+    if not used:
+        reasons = "; ".join(f"{r['reference_path']}: {r['reason']}" for r in unused)
+        raise ValueError(f"No positive reference/map feature pair defines a display multiplier. {reasons}")
+    factor = float(np.median([r["per_reference_factor"] for r in used]))
+    if not np.isfinite(factor) or factor <= 0:
+        raise ValueError("The median reference-to-map multiplier must be finite and positive.")
+    for record in used:
+        scaled = factor * record["map_feature"]["height"]
+        record["scaled_map_height_in_reference_units"] = scaled
+        record["scaled_height_over_reference_height"] = scaled / record["reference_feature"]["height"]
+    diagnostics = {"factor": factor, "reference_unit": unit, "map_unit": panel.unit,
+                   "factor_unit": "1" if unit == panel.unit else f"{unit} per {panel.unit}",
+                   "n_references": len(used), "n_requested": len(assignments), "references": used,
+                   "unused_references": unused, "note": note.strip(),
+                   "method": "median of positive reference-to-map native peak height ratios",
+                   "background_method": "optional per-window median, used only to measure the feature height",
+                   "scope": "one display multiplier for the whole panel; user-assigned reference contrast"}
+    return AnchorFit(factor, unit, diagnostics, [])
