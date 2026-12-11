@@ -1,6 +1,7 @@
 ---
 name: plot-gate-sts
 description: 绘制与比较栅压依赖 STM/STS 谱。用于把 Nanonis 点谱序列或已整理的栅压–偏压矩阵画成论文伪色图、谱线瀑布图和定偏压切线，按外部参考单谱或空间 dI/dV 网格像素的峰高调整两图的相对显示色阶，也可用同测点同栅压的独立单谱做电导标定，比较 VHS 峰强。
+license: MIT
 ---
 
 # 栅压依赖 STS 绘图
@@ -32,3 +33,7 @@ description: 绘制与比较栅压依赖 STM/STS 谱。用于把 Nanonis 点谱�
 默认导出编辑友好的矢量文字/坐标轴与栅格化色块，按需要保留高分辨率位图；从实际渲染读取字体回退信息。交稿时将处理记录和足以复现色阶的参数与图一同交付。
 
 原始 `gate.py` 将读谱和归一化交给外部 `gate_sts_core`。这里提供独立实现。其注释描述逐偏压电流比，而函数参数写作 `setpoint`。本 skill 用 `feenstra` 和 `setpoint` 分别指定这两种公式；需要复刻旧结果时，先用旧模块或同一组旧导出数组验证。
+
+## 许可证与引用 / License and citation
+
+本技能采用 [MIT 许可证](LICENSE)。单独复制或重新分发技能目录时，请保留许可证和适用的[第三方声明](THIRD_PARTY_NOTICES.md)。科研引用信息见[原始仓库的 CITATION.cff](https://github.com/MrDe11a/plot-gate-sts/blob/main/CITATION.cff)；引用是学术建议，而非附加许可条件。记录实际使用的版本或 Git commit。

@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use this software in your research, please cite it using the following metadata."
+title: "plot-gate-sts: An Agent Skill and Python CLI for Gate-Dependent Scanning Tunneling Spectroscopy"
+type: software
+authors:
+  - family-names: Tian
+    given-names: Ziyi
+repository-code: "https://github.com/MrDe11a/plot-gate-sts"
+license: MIT
+keywords:
+  - scanning tunneling spectroscopy
+  - gate-dependent spectroscopy
+  - scientific agent
+  - scientific visualization
+  - reproducible research

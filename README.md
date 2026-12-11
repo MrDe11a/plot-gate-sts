@@ -69,3 +69,15 @@ python .agents/skills/plot-gate-sts/scripts/plot_gate_sts.py map-A.npz map-B.npz
 - [输入格式与完整命令示例](.agents/skills/plot-gate-sts/references/inputs.md)
 - [绘图量与色阶的选择](.agents/skills/plot-gate-sts/references/comparison.md)
 - [独立单谱标定、残差和峰高比](.agents/skills/plot-gate-sts/references/paired-spectra.md)
+
+## 许可证与科研引用 / License and citation
+
+本项目原创软件及随附文档采用 [MIT 许可证](LICENSE)，另有说明的内容除外。第三方组件遵循各自的许可证，详见 [第三方声明](THIRD_PARTY_NOTICES.md)。如在科研工作中使用本软件，欢迎依据 [CITATION.cff](CITATION.cff) 引用，并记录实际使用的版本或 Git commit、处理参数与标定模式。科研引用是学术建议，不是 MIT 许可证的附加条件。
+
+软件按现状提供，不作担保。显示色阶调整不等于物理标定；使用者应核查输入元数据、测量条件、数值结果及图像的科学解释。用户提供的实验数据不属于本软件许可的范围。
+
+The original software and accompanying project documentation are available under the [MIT License](LICENSE), except where otherwise noted. Third-party components remain subject to their own licenses; see [Third-party notices](THIRD_PARTY_NOTICES.md).
+
+If you use plot-gate-sts in scientific research, please cite the software using [CITATION.cff](CITATION.cff) and report the version or commit, processing parameters, and calibration mode used. This request for scholarly citation is not an additional condition of the MIT License.
+
+The software is provided without warranty. Display contrast adjustment does not constitute physical calibration. Users are responsible for verifying input metadata, measurement conditions, numerical results, and the scientific interpretation of figures. User-provided experimental data are not covered by this software license.
